@@ -11,6 +11,8 @@ from gaussian_splatting.diff_gaussian_rasterization import (
     GaussianRasterizationSettings,
     GaussianRasterizer,
 )
+from plyfile import PlyData
+import math
 
 
 class GaussianSplat:
@@ -49,8 +51,7 @@ class GaussianSplat:
         self.device = torch.device(device)
         self.shDegree = sh_degree
 
-        self.splats = GaussianModel(sh_degree).to(self.device)
-        self.splats.load_ply(str(path))
+        self.splats = self.load_gaussian_ply(str(path))
 
         return self
 
@@ -214,3 +215,17 @@ class GaussianSplat:
     def Save(self, path):
 
         self.splats.save_ply(str(path))
+
+    def load_gaussian_ply(self,path, device="cuda"):
+        ply = PlyData.read(path)
+
+        props = [p.name for p in ply.elements[0].properties]
+        f_rest = [p for p in props if p.startswith("f_rest_")]
+
+        sh_degree = int(math.sqrt(len(f_rest) / 3 + 1) - 1)
+
+        gaussians = GaussianModel(sh_degree).to(device)
+        gaussians.load_ply(path)
+
+        print(f"Automatically detected SH degree: {sh_degree}")
+        return gaussians
