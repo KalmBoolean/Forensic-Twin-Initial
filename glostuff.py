@@ -24,9 +24,8 @@ def GlobalMap(outputDir,imageDir):
     pycolmap.match_sequential(
         database_path=str(databasePath)
     )
-
-
-    models = pycolmap.global_mapping(
+    
+    models = pycolmap.incremental_mapping(
         database_path=str(databasePath),
         image_path=imageDir,
         output_path=str(sparseDir)

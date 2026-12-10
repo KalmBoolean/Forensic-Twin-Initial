@@ -4,16 +4,16 @@ import torch
 import torch.nn.functional as F
 import pycolmap
 from gaussian_splatting import GaussianModel
-from gaussian_splatting.dataset.colmap import colmap_init
-from gaussian_splatting.trainer import BaseOpacityResetDensificationTrainer
+from gaussian_splatting_mcmc.train import prepare_training
 from gaussian_splatting.dataset.colmap import ColmapCameraDataset
 from gaussian_splatting.diff_gaussian_rasterization import (
     GaussianRasterizationSettings,
     GaussianRasterizer,
 )
+
 from plyfile import PlyData
 import math
-
+import random
 
 class GaussianSplat:
 
@@ -77,11 +77,6 @@ class GaussianSplat:
         
         for filePath in sparseDir.glob("*.bin"):
             filePath.rename(modelDir / filePath.name)
-            
-        colmap_init(
-            self.splats,
-            str(self.undistortedPath)
-        )
 
     def Render(self, camera, custom_w2c=None):
 
@@ -182,21 +177,23 @@ class GaussianSplat:
         iterations=7000,
         callback=None,
     ):
-        
-
+        self.Initialize()
         dataset = ColmapCameraDataset(str(self.undistortedPath))
 
-        if self.splats is None:
-            self.Initialize()
-
-        trainer = BaseOpacityResetDensificationTrainer(
-            self.splats,
-            dataset=dataset,
+        dataset, self.splats, trainer = prepare_training(
+            sh_degree=self.shDegree,
+            source=str(self.undistortedPath),
+            device=str(self.device),
+            mode="densify-pruning",
+            trainable_camera=False,
         )
 
+        indices = list(range(len(dataset)))
         for i in range(iterations):
 
-            camera = dataset[i % len(dataset)]
+            if i % len(dataset) == 0:
+                random.shuffle(indices)
+            camera = dataset[indices[i % len(dataset)]]
 
             loss, out = trainer.step(camera)
 
