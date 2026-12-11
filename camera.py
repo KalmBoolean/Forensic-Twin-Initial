@@ -54,7 +54,15 @@ class Camera:
             device=self.device,
         )
 
-    def view_matrix(self):
+    # ---- Camera basis (COLMAP convention) ------------------------------
+    # Right-handed COLMAP camera: x = right, y = down, z = forward.
+    # COLMAP worlds are Y-down (scene-up is -Y), so at yaw=pitch=0 the
+    # camera looks along -Z with right=-X, down=+Y. This matches the
+    # SfM reconstructions, splatjs._BuildCam and the rasterisers - the
+    # old OpenGL basis (Y-up/Z-back) showed COLMAP scenes upside down.
+    # pitch > 0 looks up (toward -Y); yaw > 0 turns toward screen-right.
+
+    def _basis(self):
         yaw = np.radians(self.yaw)
         pitch = np.radians(self.pitch)
 
@@ -62,16 +70,28 @@ class Camera:
         cp, sp = np.cos(pitch), np.sin(pitch)
 
         forward = np.array(
-            [sy * cp, -sp, -cy * cp],
+            [-sy * cp, -sp, -cy * cp],
             dtype=np.float32,
         )
         right = np.array(
-            [cy, 0.0, sy],
+            [-cy, 0.0, sy],
             dtype=np.float32,
         )
-        up = np.cross(right, forward)
+        down = np.cross(forward, right)
 
-        rotation = np.stack([right, up, -forward], axis=0)
+        return right, down, forward
+
+    def _rolled_basis(self):
+        """Basis after camera roll (roll keys / view_matrix_with_roll)."""
+        right, down, forward = self._basis()
+        roll = np.radians(self.roll)
+        cr, sr = np.cos(roll), np.sin(roll)
+        return cr * right - sr * down, sr * right + cr * down, forward
+
+    def view_matrix(self):
+        right, down, forward = self._basis()
+
+        rotation = np.stack([right, down, forward], axis=0)
 
         viewmat = np.eye(4, dtype=np.float32)
         viewmat[:3, :3] = rotation
@@ -122,77 +142,38 @@ class Camera:
         self.roll += delta * self.mouseSensitivity
 
     def pan(self, dx, dy):
-        """Pan relative to the camera's rolled image plane."""
-        yaw = np.radians(self.yaw)
-        pitch = np.radians(self.pitch)
-        roll = np.radians(self.roll)
-
-        cy, sy = np.cos(yaw), np.sin(yaw)
-        cp, sp = np.cos(pitch), np.sin(pitch)
-
-        forward = np.array(
-            [sy * cp, -sp, -cy * cp],
-            dtype=np.float32,
-        )
-        right = np.array(
-            [cy, 0.0, sy],
-            dtype=np.float32,
-        )
-        up = np.cross(right, forward)
-
-        cr, sr = np.cos(roll), np.sin(roll)
-
-        rolled_right = cr * right - sr * up
-        rolled_up = sr * right + cr * up
+        """Pan relative to the camera's rolled image plane (dx right, dy down)."""
+        right, down, _forward = self._rolled_basis()
 
         self.position += (
-            rolled_right * float(dx)
-            + rolled_up * float(dy)
+            right * float(dx)
+            + down * float(dy)
         ).astype(np.float32)
 
     # ---- Movement ---------------------------------------------------
 
     def move(self, x, y, z):
-        """Move without allowing diagonal input to increase speed."""
+        """Move in camera space: x = screen-right, y = screen-down,
+        z = forward. Diagonal input is normalised so it is not faster."""
         direction = np.array([x, y, z], dtype=np.float32)
 
         magnitude = float(np.linalg.norm(direction))
         if magnitude > 1.0:
             direction /= magnitude
 
-        yaw = np.radians(self.yaw)
-        pitch = np.radians(self.pitch)
+        right, down, forward = self._rolled_basis()
 
-        forward = np.array(
-            [
-                np.sin(yaw) * np.cos(pitch),
-                -np.sin(pitch),
-                -np.cos(yaw) * np.cos(pitch),
-            ],
-            dtype=np.float32,
-        )
-
-        right = np.array(
-            [np.cos(yaw), 0.0, np.sin(yaw)],
-            dtype=np.float32,
-        )
-
-        world_up = np.array(
-            [0.0, 1.0, 0.0],
-            dtype=np.float32,
-        )
-
-        # Roll does not affect movement speed or forward direction.
         self.position += (
             right * direction[0]
-            + world_up * direction[1]
+            + down * direction[1]
             + forward * direction[2]
         )
 
     def rotate(self, dx, dy):
-        """Rotate the camera without modifying its position."""
+        """Rotate the camera without modifying its position.
+        Drag right looks right; drag up (dy < 0) looks up."""
         self.yaw += dx * self.mouseSensitivity
-        self.pitch += dy * self.mouseSensitivity
+        self.pitch += -dy * self.mouseSensitivity
 
         self.pitch = max(-89.0, min(89.0, self.pitch))
 

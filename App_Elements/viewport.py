@@ -104,10 +104,10 @@ class Viewport(QLabel):
         speed = self.camera.moveSpeed
 
         if event.key() == Qt.Key.Key_W:
-            self.camera.move(0, 0, -speed)
+            self.camera.move(0, 0, speed)
 
         elif event.key() == Qt.Key.Key_S:
-            self.camera.move(0, 0, speed)
+            self.camera.move(0, 0, -speed)
 
         elif event.key() == Qt.Key.Key_A:
             self.camera.move(-speed, 0, 0)

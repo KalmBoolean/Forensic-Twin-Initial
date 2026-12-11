@@ -30,6 +30,7 @@ class SceneBuilder(QWidget):
     def __init__(self, workspacePath,parent=None):
         super().__init__(parent)
         self.workspace_path = workspacePath
+        self.buildPath = None
         self.worker = None
         self.viewportArea = ViewportArea()
 
@@ -121,6 +122,13 @@ class SceneBuilder(QWidget):
         self.gaussianSplat = gaussianSplat
 
         try:
+
+            # buildPath is only set by CreateBuild(); builds selected from the
+            # workspace tree (FolderBuildWorker) never set it (and it would be
+            # stale for a second build). Both workers train <build>/images, so
+            # derive the build root from the finished splat instead.
+            if getattr(self.gaussianSplat, "imgPath", None):
+                self.buildPath = Path(self.gaussianSplat.imgPath).parent
 
             self.GetProjectItems(self.buildPath)
 

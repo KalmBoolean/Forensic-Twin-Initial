@@ -151,7 +151,7 @@ class ViewportArea(QWidget):
             return
 
         try:
-            splat = GaussianSplat.FromPLY(
+            splat = GaussianSplat.FromPLY2D(
                 str(path),
                 device="cuda"
             )
