@@ -1,4 +1,5 @@
 
+import inspect
 from pathlib import Path
 
 import numpy as np
@@ -10,15 +11,22 @@ from transformers import AutoImageProcessor, AutoModel
 
 
 class DINOFeatureExtractor:
-    def __init__(self, modelId="facebook/dinov2-small", device="cuda", maxSide=518):
+    def __init__(self, modelId="facebook/dinov2-small", device="auto", maxSide=518):
         self.modelId = modelId
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.maxSide = maxSide
         self.processor = None
         self.model = None
 
-        if device not in ("cuda", "cpu"):
+        if device == "auto":
+            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        elif device in ("cuda", "cpu"):
+            # Honour an explicit "cpu" (previously silently upgraded to CUDA).
+            self.device = device
+        else:
             raise ValueError("Invalid device.")
+
+        if self.device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA is not available.")
 
     def Load(self):
         if self.model is None:
@@ -37,6 +45,21 @@ class DINOFeatureExtractor:
             image = ImageOps.exif_transpose(image).convert("RGB")
 
         width, height = image.size
+
+        if masks is None:
+            masks = np.zeros((0, height, width), dtype=bool)
+        masksArray = np.asarray(masks)
+        if masksArray.size == 0:
+            # torch.stack([]) below would crash on a mask-less image.
+            featureDim = int(getattr(self.model.config, "hidden_size", 384))
+            return {
+                "features": np.zeros((0, featureDim), dtype=np.float32),
+                "patchFeatures": [],
+                "patchWeights": [],
+                "gridSize": (0, 0),
+                "imageSize": (width, height)
+            }
+
         patchSize = self.model.config.patch_size
 
         if self.maxSide > 0 and max(width, height) > self.maxSide:
@@ -61,9 +84,18 @@ class DINOFeatureExtractor:
         context = torch.autocast("cuda", dtype=torch.float16) if self.device == "cuda" else nullcontext()
 
         with torch.inference_mode(), context:
+            # interpolate_pos_encoding only exists in newer transformers;
+            # without it, non-native sizes error instead of interpolating,
+            # so only pass it where the installed model accepts it. Our
+            # resize to a patch multiple already keeps sizes sane.
+            forwardKwargs = {}
+            if "interpolate_pos_encoding" in inspect.signature(
+                self.model.forward
+            ).parameters:
+                forwardKwargs["interpolate_pos_encoding"] = True
             output = self.model(
                 pixel_values=imageTensor,
-                interpolate_pos_encoding=True
+                **forwardKwargs
             )
 
         patchFeatures = output.last_hidden_state[:, 1:, :]
@@ -83,6 +115,8 @@ class DINOFeatureExtractor:
             device=self.device
         )
 
+        if maskTensor.ndim == 2:
+            maskTensor = maskTensor.unsqueeze(0)
         if maskTensor.ndim != 3:
             raise ValueError("Masks must have shape (N, H, W).")
 
@@ -103,7 +137,9 @@ class DINOFeatureExtractor:
             selected = mask > 0.05
 
             if not selected.any():
-                features.append(torch.zeros(featureMap.shape[-1]))
+                features.append(torch.zeros(
+                    featureMap.shape[-1], device=self.device
+                ).cpu())
                 allPatchFeatures.append(torch.empty((0, featureMap.shape[-1])))
                 allPatchWeights.append(torch.empty(0))
                 continue

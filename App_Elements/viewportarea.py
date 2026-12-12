@@ -122,14 +122,16 @@ class ViewportArea(QWidget):
             viewer
         )
 
-    def show_splat(self, splat, name):
-        key = f"splat:{self.k}"
-        self.k += 1
+    def show_splat(self, splat, name, key=None):
+        # One tab per splat object (previously a fresh tab per call, which
+        # made it impossible to navigate an already-open viewport).
+        # Returns the Viewport widget so callers can move its camera.
+        key = key or f"splat:{id(splat)}"
         if key in self.open_tabs:
             self.tabs.setCurrentWidget(
                 self.open_tabs[key]
             )
-            return
+            return self.open_tabs[key]
 
         viewport = Viewport()
         viewport.setSplat(splat)
@@ -139,6 +141,7 @@ class ViewportArea(QWidget):
             name,
             viewport
         )
+        return viewport
 
     def load_ply(self, path):
         path = Path(path)
@@ -155,6 +158,10 @@ class ViewportArea(QWidget):
                 str(path),
                 device="cuda"
             )
+            # FromPLY2D leaves imgPath=None; keep the PLY path on the splat
+            # so segmentation can derive its build directory (source
+            # images + COLMAP cameras) and find cached semantics.
+            splat.plyPath = path
 
             viewport = Viewport()
             viewport.setSplat(splat)
