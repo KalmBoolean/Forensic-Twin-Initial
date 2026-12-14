@@ -20,6 +20,8 @@ from .projectitems import *
 
 from abstractors.workers import BuildWorker
 from segmentworker import SegmentationWorker
+from analysisworker import AnalysisWorker
+from .analysisitems import AddAnalysisFolder, UpsertAnalysisItems
 from videoconvert import VIDEO_FILE_FILTER
 from videoworker import VideoConvertWorker
 from .leftpanel import LeftPanel
@@ -51,6 +53,8 @@ class SceneBuilder(QWidget):
         )
         self.gaussianSplat = None
         self.segmentWorker = None
+        self.analysisWorker = None
+        self._analysisBuildPath = None
         self.videoWorker = None
         self._segmenting = False
         # Bumped whenever a new build starts, so a segmentation result
@@ -247,14 +251,28 @@ class SceneBuilder(QWidget):
             if not auto:
                 QMessageBox.warning(
                     self, "No Scene",
-                    "Build or open a Gaussian scene first, then segment it."
+                    "Build or open a Gaussian scene first, then analyse it."
                 )
             return
 
         self._segmenting = True
         self._segmentForEpoch = getattr(self, "_segmentEpoch", 0)
+        # Image-based forensic analysis needs segmentation's mask hand-off.
+        # If neither the in-memory hand-off nor the forensic mask sidecar
+        # exists yet (e.g. semantics cached by an older run), force one
+        # fresh segmentation pass to produce it; afterwards the sidecar
+        # makes cached runs image-based too.
+        forceResegment = not getattr(splat, "forensicObservations", None)
+        if forceResegment and plyPath is not None:
+            try:
+                from forensic_analysis import _ObservationsSidecarPaths
+                if _ObservationsSidecarPaths(plyPath)[0].exists():
+                    forceResegment = False
+            except Exception:
+                pass
         self.segmentWorker = SegmentationWorker(
-            splat, buildPath=buildPath, plyPath=plyPath
+            splat, buildPath=buildPath, plyPath=plyPath,
+            forceResegment=forceResegment,
         )
         self.segmentWorker.signals.statusChanged.connect(
             self._OnSegmentStatus
@@ -267,7 +285,7 @@ class SceneBuilder(QWidget):
         )
         self.rightPanel.setSegmentEnabled(False)
         self.progress.show()
-        self.statusLabel.setText("Segmenting scene...")
+        self.statusLabel.setText("Analysing scene (segmenting)...")
         self.threadpool.start(self.segmentWorker)
 
     def _OnSegmentStatus(self, txt):
@@ -276,16 +294,17 @@ class SceneBuilder(QWidget):
     def _EndSegmentationUI(self):
         self._segmenting = False
         self.segmentWorker = None
+        self.analysisWorker = None
         self.rightPanel.setSegmentEnabled(True)
         self.progress.hide()
 
     def _OnSegmentationFinished(self, records, splat):
-        self._EndSegmentationUI()
         # A new build may have started while this ran; only populate the
         # search tree when the result belongs to the current scene. (A
         # tree-opened PLY legitimately differs from the last built splat,
         # so staleness is tracked by build epoch, not object identity.)
         if getattr(self, "_segmentForEpoch", 0) != getattr(self, "_segmentEpoch", 0):
+            self._EndSegmentationUI()
             self.statusLabel.setText("Segmentation finished for a previous scene")
             return
         self.gaussianSplat = splat
@@ -293,6 +312,90 @@ class SceneBuilder(QWidget):
         self.statusLabel.setText(
             f"Found {len(records)} scene objects - search above"
             if records else "No scene objects found"
+        )
+        # Stage 2 of Analyse: forensic pattern analysis of these segments.
+        # _segmenting stays true (button disabled, progress up) across both
+        # stages; if analysis cannot start, end the busy state now.
+        if not self._StartAnalysis(records, splat):
+            self._EndSegmentationUI()
+
+    # ---------------------------------------------------- forensic analysis
+
+    def _AnalysisTarget(self, splat):
+        """(buildPath, plyPath) for the *segmented* splat specifically -
+        records' Gaussian indices belong to it, even if the user switched
+        viewport tabs while segmentation ran."""
+        buildPath = None
+        plyPath = getattr(splat, "plyPath", None) if splat is not None else None
+        if plyPath is not None:
+            plyPath = Path(plyPath)
+            try:
+                from semantic_segmentation import DeriveBuildPath
+                buildPath = DeriveBuildPath(plyPath)
+            except Exception:
+                buildPath = None
+        if buildPath is None and splat is not None \
+                and getattr(splat, "imgPath", None):
+            buildPath = Path(splat.imgPath).parent
+        if buildPath is None and splat is not None:
+            try:
+                from notations import BuildPathForSplat
+                buildPath = BuildPathForSplat(splat)
+            except Exception:
+                buildPath = None
+        if plyPath is None and buildPath is not None:
+            candidate = Path(buildPath) / "output" / "gsplat.ply"
+            if candidate.exists():
+                plyPath = candidate
+        return buildPath, plyPath
+
+    def _StartAnalysis(self, records, splat):
+        if splat is None:
+            return False
+        buildPath, plyPath = self._AnalysisTarget(splat)
+        self._analysisBuildPath = buildPath
+        self.analysisWorker = AnalysisWorker(
+            splat, records, buildPath=buildPath, plyPath=plyPath
+        )
+        self.analysisWorker.signals.statusChanged.connect(self._OnSegmentStatus)
+        self.analysisWorker.signals.finished.connect(self._OnAnalysisFinished)
+        self.analysisWorker.signals.failed.connect(self._OnAnalysisFailed)
+        self.rightPanel.setSegmentEnabled(False)
+        self.progress.show()
+        self.statusLabel.setText(
+            "Segmentation done - analysing bloodstains and footprints..."
+        )
+        self.threadpool.start(self.analysisWorker)
+        return True
+
+    def _OnAnalysisFinished(self, reports, splat):
+        stale = getattr(self, "_segmentForEpoch", 0) != getattr(self, "_segmentEpoch", 0)
+        buildPath = getattr(self, "_analysisBuildPath", None)
+        self._EndSegmentationUI()
+        if stale:
+            self.statusLabel.setText("Analysis finished for a previous scene")
+            return
+        # Reports are per-kind objects; the tree upsert and the status line
+        # are kind-agnostic (each report summarises itself).
+        try:
+            UpsertAnalysisItems(self.leftPanel, buildPath, reports, splat=splat)
+        except Exception as error:
+            print(f"WARNING: could not add analysis items to the project tree ({error})")
+        summary = ", ".join(report.summary_line() for report in reports or [])
+        self.statusLabel.setText(
+            f"Analysis complete: {summary} - see the Analysis folder in the project tree"
+            if summary else "Analysis complete"
+        )
+
+    def _OnAnalysisFailed(self, message, tb):
+        self._EndSegmentationUI()
+        self.statusLabel.setText("Forensic analysis failed")
+        print(tb)
+        QMessageBox.warning(
+            self, "Analysis Failed",
+            f"{message}\n\nSegmentation results are unaffected; the "
+            "bloodstain/footprint reports were not written. "
+            "See console for the full traceback."
         )
 
     def _OnSegmentationFailed(self, message, tb):
@@ -343,6 +446,17 @@ class SceneBuilder(QWidget):
         if output_path.exists():
             for path in sorted(output_path.glob("*.ply")):
                 PlyItem(path, output_folder)
+
+        # Forensic reports from a previous Analyse run (bloodstains /
+        # footprints sidecars next to the PLY) appear as project items;
+        # discovery is kind-agnostic (see analysisitems.AddAnalysisFolder).
+        try:
+            AddAnalysisFolder(
+                build_item, build_path,
+                splat=getattr(self, "gaussianSplat", None),
+            )
+        except Exception as error:
+            print(f"WARNING: could not load analysis items for {build_path} ({error})")
 
         build_item.setExpanded(True)
         images_folder.setExpanded(True)

@@ -8,10 +8,10 @@ from PIL import Image, ImageOps
 
 
 class SamSegmenter:
-    def __init__(self, modelId="facebook/sam2.1-hiera-tiny", device="auto", maxSide=1024, pointsPerBatch=8, predIouThreshold=0.8, stabilityThreshold=0.88, minArea=100, maxMasks=0, dedupIou=0.9):
+    def __init__(self, modelId="facebook/sam-vit-huge", device="auto", maxSide=1024, pointsPerBatch=8, predIouThreshold=0.88, stabilityThreshold=0.95, minArea=100, maxMasks=0, dedupIou=0.9, pointsPerCrop=32, cropsNLayers=0):
         self.modelId = modelId
-        # Model actually loaded (falls back to SAM1 when this transformers
-        # build has no SAM2 support - see Load()).
+        # Model actually loaded (falls back through smaller SAM1 encoders
+        # when the requested model cannot be loaded - see Load()).
         self.modelIdUsed = None
         # Automatic mask generation returns many near-identical nested
         # masks; drop a mask whose IoU with a higher-scored kept mask is
@@ -20,6 +20,8 @@ class SamSegmenter:
         self.device = 0 if device == "auto" and torch.cuda.is_available() else -1 if device == "auto" or device == "cpu" else 0
         self.maxSide = maxSide
         self.pointsPerBatch = pointsPerBatch
+        self.pointsPerCrop = pointsPerCrop
+        self.cropsNLayers = cropsNLayers
         self.predIouThreshold = predIouThreshold
         self.stabilityThreshold = stabilityThreshold
         self.minArea = minArea
@@ -40,13 +42,17 @@ class SamSegmenter:
             modelDtype = torch.float16 if self.device >= 0 else torch.float32
 
             candidates = [self.modelId]
-            # transformers < 4.42 has no SAM2 model class, so
-            # facebook/sam2.1-hiera-tiny cannot load there at all
-            # (Unrecognized configuration class "sam2"). Fall back to the
-            # SAM1 pipeline this transformers version supports; upgrade
-            # transformers if you want the SAM2.1 weights used above.
-            if "sam2" in self.modelId.lower() and not hasattr(transformers, "Sam2Model"):
-                candidates.append("facebook/sam-vit-base")
+            # Fall back through the SAM1 encoders if the requested model
+            # cannot be fetched/loaded (offline, or a SAM2 checkpoint on a
+            # transformers build without Sam2Model - SAM2 needs
+            # transformers >= 4.53, which in turn breaks this repo's pinned
+            # diffusers/Difix stack, so the largest SAM1 encoder is the
+            # default). ViT-Huge masks are dramatically cleaner than the
+            # ViT-Base fallback this used to land on.
+            for extra in ("facebook/sam-vit-huge", "facebook/sam-vit-large",
+                          "facebook/sam-vit-base"):
+                if extra not in candidates:
+                    candidates.append(extra)
 
             lastError = None
             for candidate in candidates:
@@ -60,10 +66,8 @@ class SamSegmenter:
                     self.modelIdUsed = candidate
                     if candidate != self.modelId:
                         print(
-                            f"WARNING: {self.modelId} unavailable with "
-                            f"transformers {transformers.__version__} "
-                            f"(no SAM2 support); using {candidate} instead. "
-                            "pip install -U transformers to use SAM2.1."
+                            f"WARNING: {self.modelId} unavailable "
+                            f"({lastError}); using {candidate} instead."
                         )
                     break
                 except Exception as error:
@@ -105,6 +109,8 @@ class SamSegmenter:
             result = self.generator(
                 inferenceImage,
                 points_per_batch=self.pointsPerBatch,
+                points_per_crop=self.pointsPerCrop,
+                crops_n_layers=self.cropsNLayers,
                 pred_iou_thresh=self.predIouThreshold,
                 stability_score_thresh=self.stabilityThreshold
             )

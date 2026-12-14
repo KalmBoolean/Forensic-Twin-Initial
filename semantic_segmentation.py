@@ -47,7 +47,7 @@ SH_C0 = 0.28209479177387814
 # Bump whenever the labelling method changes materially (model/crops):
 # sidecars stamped with any other version are ignored and re-segmented,
 # so an upgraded labeller never silently reuses stale wrong names.
-SEMANTICS_VERSION = "4-confidence"
+SEMANTICS_VERSION = "13-linspace-opacity"
 
 
 def _status(onStatus, message):
@@ -177,6 +177,10 @@ def ResolveViews(buildPath):
 
 
 def SubsampleViews(views, maxViews):
+    """Evenly spaced views by capture order (first, last, and uniformly
+    between). Pose-diverse (farthest-point) selection was tried and
+    reverted: seeding with extreme poses over-weights wide establishing
+    frames whose background masks merge into mega-segments."""
     if maxViews <= 0 or len(views) <= maxViews:
         return list(views)
     indices = np.unique(
@@ -677,7 +681,7 @@ def _FinalAssignment(localsList, groups, numGaussians, minVote=0.25, returnStats
     return results, stats
 
 
-def _BuildHierarchy(candidates, minContainment=0.6, minSizeFactor=1.15):
+def _BuildHierarchy(candidates, minContainment=0.6, minSizeFactor=1.15, points=None):
     """Link candidates into a part/whole forest, in place.
 
     Each candidate needs ``support`` (union of its member locals' Gaussian
@@ -689,6 +693,13 @@ def _BuildHierarchy(candidates, minContainment=0.6, minSizeFactor=1.15):
     guarantees acyclicity. Sets ``parentIdx``, ``children`` (indices),
     ``depth`` and ``subtreeIds`` (own ids unioned with all descendants',
     smallest-first so children are complete before their parents).
+
+    When Gaussian ``points`` (means, Nx3) are given, a parent must also
+    *spatially* contain the child: the child's own-Gaussian centroid must
+    lie inside the parent's support bbox (10% margin). Support overlap in
+    id space alone produces nonsense nesting (door inside bloodstain,
+    bloodstain inside neck) whenever masks leaked across objects; genuine
+    parts (fan inside its air conditioner) satisfy both tests.
     """
     count = len(candidates)
     for candidate in candidates:
@@ -731,6 +742,21 @@ def _BuildHierarchy(candidates, minContainment=0.6, minSizeFactor=1.15):
                 if overlap:
                     overlaps[(i, j)] = float(overlap)
 
+    centres = bboxes = None
+    if points is not None:
+        pts = np.asarray(points)
+        centres, bboxes = [], []
+        for cand in candidates:
+            ownIds = np.asarray(cand["ids"], dtype=np.int64)
+            ownPts = pts[ownIds] if len(ownIds) else np.zeros((0, 3))
+            centres.append(ownPts.mean(axis=0) if len(ownPts) else np.zeros(3))
+            supIds = np.asarray(cand.get("support", ownIds), dtype=np.int64)
+            supPts = pts[supIds] if len(supIds) else ownPts
+            if len(supPts):
+                bboxes.append((supPts.min(axis=0), supPts.max(axis=0)))
+            else:
+                bboxes.append((np.zeros(3), np.zeros(3)))
+
     for child in range(count):
         if sizes[child] == 0:
             continue
@@ -743,6 +769,12 @@ def _BuildHierarchy(candidates, minContainment=0.6, minSizeFactor=1.15):
             containmentScore = overlap / sizes[child]
             if containmentScore < minContainment:
                 continue
+            if bboxes is not None:
+                lo, hi = bboxes[parent]
+                margin = 0.10 * np.maximum(hi - lo, 1e-9)
+                centre = centres[child]
+                if np.any(centre < lo - margin) or np.any(centre > hi + margin):
+                    continue
             key = (sizes[parent], -containmentScore)
             if bestKey is None or key < bestKey:
                 bestKey = key
@@ -951,16 +983,16 @@ def _SmallMaskCrop(mask):
 
 
 def SegmentScene(splat, buildPath=None, plyPath=None, onStatus=None,
-                 maxViews=16, minLocalGaussians=20, minFinalGaussians=25,
+                 maxViews=16, minLocalGaussians=30, minFinalGaussians=100,
                  singleViewMinGaussians=100, minVote=0.25,
                  mergeContainment=0.55, mergeSameViewJaccard=0.7,
                  mergeDinoCosine=0.35, mergeMinSizeRatio=0.35,
                  minSegmentConfidence=0.0, minLabelConfidence=0.0,
                  minConfidence=0.0,
                  withDino=True, withClip=True,
-                 samModel="facebook/sam2.1-hiera-tiny",
-                 dinoModel="facebook/dinov2-small",
-                 clipModel="openai/clip-vit-large-patch14",
+                 samModel="facebook/sam-vit-huge",
+                 dinoModel="facebook/dinov2-base",
+                 clipModel="openai/clip-vit-large-patch14-336",
                  depthGate=True, renderMaxSide=1024):
     """Segment a built splat; returns (and attaches) the segment records.
 
@@ -1055,8 +1087,16 @@ def SegmentScene(splat, buildPath=None, plyPath=None, onStatus=None,
             except Exception as error:
                 print(f"WARNING: depth render failed on {view['name']} ({error}); lifting without depth gate")
 
+        # Tighter than the 0.15 default: at alley scale 15% of depth is
+        # over a metre of slack, letting Gaussians leak into neighbouring
+        # objects' masks and corrupting segment supports (and hence the
+        # containment hierarchy built from them).
+        # minOpacity: translucent filler/dust Gaussians (opacity < 0.1)
+        # otherwise vote into every mask their centre projects onto and
+        # can found junk segments on raw count alone.
         lifted = projector.LiftMasksByCentres(
-            masks, view["camera"], depthMap=depthMap, depthKind=depthKind
+            masks, view["camera"], depthMap=depthMap, depthKind=depthKind,
+            depthTolRel=0.08, minOpacity=0.1,
         )
         kept = 0
         for maskIdx, (ids, weights) in enumerate(lifted):
@@ -1136,7 +1176,8 @@ def SegmentScene(splat, buildPath=None, plyPath=None, onStatus=None,
         candidates = kept
 
     candidates.sort(key=lambda candidate: len(candidate["ids"]), reverse=True)
-    _BuildHierarchy(candidates)
+    meansNp = projector.Means().detach().cpu().numpy()
+    _BuildHierarchy(candidates, minContainment=0.85, points=meansNp)
     numRoots = sum(1 for candidate in candidates if candidate["parentIdx"] is None)
     _status(onStatus, f"{len(candidates)} segments ({numRoots} top-level objects) after merging/filtering; naming them with CLIP...")
 
@@ -1150,10 +1191,13 @@ def SegmentScene(splat, buildPath=None, plyPath=None, onStatus=None,
             print(f"WARNING: CLIP labeller unavailable ({error}); segments will be named 'object N'")
             labeller = None
 
-    means = projector.Means().detach().cpu().numpy()
+    means = meansNp
     imageCache = {}
 
-    def representativeSamples(candidate):
+    def representativeLocals(candidate):
+        """Best member locals (one per view, best final-set overlap first) -
+        the same selection the CLIP samples below use, also handed to the
+        forensic pass as image-mask observations (see records loop)."""
         finalSet = set(int(value) for value in candidate["ids"].tolist())
         scored = []
         for localIdx in candidate["members"]:
@@ -1164,12 +1208,20 @@ def SegmentScene(splat, buildPath=None, plyPath=None, onStatus=None,
             scored.append((overlap, local))
         scored.sort(key=lambda pair: pair[0], reverse=True)
 
-        samples = []
+        chosen = []
         usedViews = set()
         for _, local in scored:
             if local["viewIdx"] in usedViews:
                 continue
             usedViews.add(local["viewIdx"])
+            chosen.append(local)
+            if len(chosen) >= 6:
+                break
+        return chosen
+
+    def representativeSamples(candidate):
+        samples = []
+        for local in representativeLocals(candidate):
             path = local["imagePath"]
             if path not in imageCache:
                 with Image.open(path) as opened:
@@ -1180,7 +1232,7 @@ def SegmentScene(splat, buildPath=None, plyPath=None, onStatus=None,
             maskImage = Image.fromarray(local["cropMask"].astype(np.uint8) * 255)
             maskImage = maskImage.resize(crop.size, Image.Resampling.NEAREST)
             samples.append((crop, np.asarray(maskImage) > 0))
-            if len(samples) >= 3:
+            if len(samples) >= 6:
                 break
         return samples
 
@@ -1225,6 +1277,27 @@ def SegmentScene(splat, buildPath=None, plyPath=None, onStatus=None,
         candidate["labelAgreement"] = agreement
         candidate["clipMargin"] = float(score - secondScore)
         labels.append((label, score, topLabels, displayName))
+
+    # Drop leaf fragments that are both tiny and label-ambiguous: SAM grid
+    # slivers (pipe/cable/edge fragments CLIP names "baseball bat"/"neck"
+    # on a coin flip) survive every other filter because they recur across
+    # views. Thresholds are deliberately tiny (0.05% of Gaussians) so real
+    # small objects - a footprint in a dense splat - are unaffected; the
+    # low-margin condition means a confidently-labelled small object also
+    # survives regardless. Internal segments are never dropped here (their
+    # Gaussians stay reachable via ancestors' subtree unions either way).
+    if candidates:
+        tinyLimit = max(50.0, 0.0005 * float(numGaussians))
+        keepFlags = [
+            bool(candidate.get("children"))
+            or len(candidate["ids"]) >= tinyLimit
+            or candidate.get("clipMargin", 1.0) >= 0.02
+            for candidate in candidates
+        ]
+        if not all(keepFlags):
+            candidates, keptIndices = _PruneCandidates(candidates, keepFlags)
+            labels = [labels[index] for index in keptIndices]
+            _status(onStatus, f"Pruned {len(keepFlags) - len(keptIndices)} tiny low-margin leaf fragments")
 
     if candidates and (minConfidence > 0 or minLabelConfidence > 0):
         keepFlags = [
@@ -1280,6 +1353,31 @@ def SegmentScene(splat, buildPath=None, plyPath=None, onStatus=None,
     if labeller is not None:
         labeller.Unload()
     splat.semanticSegments = records
+
+    # Hand the representative *image* masks to the forensic pass: patterns
+    # are then measured from mask pixels in the source photos (triangulated
+    # via rendered depth by forensic_analysis), so noisy lifted Gaussians
+    # cannot invent or distort a bloodstain/footprint. No extra SAM/CLIP
+    # work - these are the very locals/masks this pass already computed.
+    # In-memory only; forensic_analysis persists its own compact sidecar
+    # for later sessions that reuse cached segments.
+    try:
+        forensicObservations = []
+        for record, candidate in zip(records, candidates):
+            for local in representativeLocals(candidate):
+                forensicObservations.append({
+                    "segmentId": record["id"],
+                    "label": record["label"],
+                    "topLabels": record.get("topLabels") or [],
+                    "score": record.get("score", 0.0),
+                    "viewName": local["viewName"],
+                    "imagePath": local["imagePath"],
+                    "bbox": [int(v) for v in local["bbox"]],
+                    "maskCrop": local["cropMask"],
+                })
+        splat.forensicObservations = forensicObservations
+    except Exception as error:
+        print(f"WARNING: could not attach forensic image observations ({error})")
 
     # Persist next to the PLY when we know where it lives.
     sidecarJson = sidecarNpz = None

@@ -154,7 +154,12 @@ class _FlyTo(QObject):
         self.camera.yaw = self.startYaw + self.yawDelta * eased
         self.camera.pitch = self.startPitch + self.pitchDelta * eased
         self.camera.roll = self.startRoll + self.rollDelta * eased
-        if hasattr(self.widget, "renderScene"):
+        # Prefer the viewport's coalesced scheduling when it has one
+        # (requestRender), falling back to a synchronous renderScene().
+        requestRender = getattr(self.widget, "requestRender", None)
+        if callable(requestRender):
+            requestRender()
+        elif hasattr(self.widget, "renderScene"):
             self.widget.renderScene()
         if frac >= 1.0:
             self._finish()

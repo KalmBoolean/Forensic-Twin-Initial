@@ -113,7 +113,7 @@ class FolderBuildWorker(QRunnable):
 
             self.signals.statusChanged.emit("Training Gaussian Splatting")
 
-            gaussianSplat.Train2D(iterations=20000)
+            gaussianSplat.Train2D(iterations=8000)
             gaussianSplat.Save(self.buildPath/"output"/"gsplat.ply")
             self.signals.finished.emit(gaussianSplat)
 

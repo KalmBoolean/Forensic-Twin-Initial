@@ -142,6 +142,8 @@ class TwoDGSConfig(SplatJSConfig):
     maxGaussians: int = 450000
     # Difix rounds are the peak-VRAM moments (model + activations + pseudo
     # pool on top of live trainer state): smaller views, smaller pool.
+    # (Round count itself is VRAM-capped in SplatJSTrainer._SetupDifix:
+    # 1 round on <5 GiB, 2 on <9 GiB - see SplatJSConfig.difixVramCap.)
     difixViews: int = 16        # was 24
     difixMaxDim: int = 768      # was 1024
     difixMaxViews: int = 64     # was 96

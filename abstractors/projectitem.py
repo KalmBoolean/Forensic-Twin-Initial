@@ -9,6 +9,10 @@ class ItemType(Enum):
     image = auto()
     ply = auto()
     scene = auto()
+    notation = auto()
+    bloodstain = auto()
+    footprint = auto()
+    evidence = auto()
 
 
 class ProjectItem(QTreeWidgetItem):

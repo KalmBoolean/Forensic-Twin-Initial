@@ -47,6 +47,8 @@ exactly what runs when depthReg=False and difix=False):
   * difix     - Difix3D+ progressive distillation (difix.py): a few rounds of
                 novel-view render -> Difix clean-up -> pseudo ground truth that
                 is mixed into training. Difix is loaded for each round only.
+                Rounds are VRAM-capped (difixVramCap): 1 on <5 GiB cards,
+                2 on <9 GiB cards, difixRounds otherwise.
   * 2DGS hook - _Rasterize stashes render auxiliaries in self._lastAux and
                 Step() adds self._GeomLoss(aux, numel) to the regularisers.
                 Both are no-ops for plain 3D Splat.js; splat2d.SplatJS2DTrainer
@@ -166,7 +168,10 @@ class SplatJSConfig:
     difix: bool = True
     difixModel: str = "nvidia/difix"
     difixRef: bool = False           # True + difixModel="nvidia/difix_ref": feed a clean training view
-    difixRounds: int = 3
+    difixRounds: int = 3             # requested rounds; capped by difixVramCap on small GPUs
+    difixVramCap: bool = True        # cap rounds by TOTAL VRAM: <5 GiB -> 1 round,
+                                     # <9 GiB -> 2 rounds, else difixRounds (see _SetupDifix).
+                                     # False = always use difixRounds exactly as given.
     difixStartFrac: float = 0.5      # first round at this fraction of maxIters ...
     difixEndFrac: float = 0.8        # ... last round here (training continues after it)
     difixViews: int = 24             # novel views per round
@@ -407,6 +412,29 @@ def _ShRest(sh, dirs, deg):
                    + SH_C3[5] * z * (xx - yy) * sh[:, 13]
                    + SH_C3[6] * x * (xx - 3 * yy) * sh[:, 14])
     return out
+
+
+def _DifixRoundsForDevice(device):
+    """(round cap, total VRAM in GiB) for a device; cap is None when uncapped
+    (large GPU, CPU, or VRAM size unavailable). Difix rounds are the peak-VRAM
+    moments - the diffusion model plus its activations sit on top of the live
+    trainer buffers - so small cards get fewer, larger cards keep the
+    configured difixRounds:
+        < 5 GiB total  (4 GB cards)   -> 1 round
+        < 9 GiB total  (6-8 GB cards) -> 2 rounds
+        otherwise                     -> no cap"""
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return None, None
+    try:
+        totalGiB = torch.cuda.get_device_properties(dev).total_memory / 2**30
+    except Exception:
+        return None, None
+    if totalGiB < 5.0:
+        return 1, totalGiB
+    if totalGiB < 9.0:
+        return 2, totalGiB
+    return None, totalGiB
 
 
 # --------------------------------------------------------------------------- trainer
@@ -800,6 +828,12 @@ class SplatJSTrainer:
             print("difix: fewer than 2000 iterations - skipped")
             return
         R = max(1, cfg.difixRounds)
+        if cfg.difixVramCap:
+            cap, totalGiB = _DifixRoundsForDevice(self.device)
+            if cap is not None and R > cap:
+                print(f"difix: {totalGiB:.1f} GiB VRAM caps rounds at {cap} "
+                      f"(requested {R}); pass difixVramCap=False to override")
+                R = cap
         for r in range(R):
             frac = cfg.difixStartFrac + (cfg.difixEndFrac - cfg.difixStartFrac) * (r / max(1, R - 1))
             self.difixIters.append(max(cfg.refineStart + 1, int(frac * self.horizon)))

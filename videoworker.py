@@ -2,7 +2,7 @@ import traceback
 
 from PySide6.QtCore import QRunnable, QObject, Signal
 
-from videoconvert import MAX_VIDEO_FRAMES, extract_frames
+from videoconvert import TARGET_VIDEO_FRAMES, extract_frames
 
 
 class VideoConvertWorkerSignals(QObject):
@@ -19,7 +19,7 @@ class VideoConvertWorker(QRunnable):
     success the caller hands the output folder to the normal image build.
     """
 
-    def __init__(self, videoPath, outputDir, maxFrames=MAX_VIDEO_FRAMES):
+    def __init__(self, videoPath, outputDir, maxFrames=TARGET_VIDEO_FRAMES):
         super().__init__()
         self.videoPath = videoPath
         self.outputDir = outputDir

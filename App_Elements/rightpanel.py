@@ -29,7 +29,12 @@ class RightPanel(QWidget):
         self.searchBar = QLineEdit()
         self.searchBar.setPlaceholderText("Search scene objects...")
 
-        self.segmentButton = QPushButton("Segment Scene")
+        self.segmentButton = QPushButton("Analyse Scene")
+        self.segmentButton.setToolTip(
+            "Segment the open Gaussian scene, then run bloodstain pattern "
+            "and footprint analysis on it (reports appear in the project "
+            "tree's Analysis folder)."
+        )
         self.segmentButton.clicked.connect(self._OnSegmentClicked)
 
         self.confidenceLabel = QLabel("Min confidence: 0%")

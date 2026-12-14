@@ -31,6 +31,7 @@ that land in empty space, so culling points here only removes coverage.
 """
 
 import math
+import re
 import shutil
 from pathlib import Path
 
@@ -111,10 +112,12 @@ def ExtractFeatures(databasePath, imageDir, maxFeatures=8192, maxImageSize=2400)
 
 # --------------------------------------------------------------------------- 2. matching
 
-def MatchFeatures(databasePath, numImages=0, matchMode="auto", exhaustiveLimit=400):
+def MatchFeatures(databasePath, numImages=0, matchMode="auto", exhaustiveLimit=400, overlap=15):
     """Exhaustive matching is O(n^2): fine up to ~400 images on a laptop GPU, slow and hot
     beyond that. matchMode: "auto" | "exhaustive" | "sequential".
-    Sequential assumes images are ordered (video frames / walk-around captures)."""
+    Sequential assumes images are ordered (video frames / walk-around captures).
+    overlap is the sequential pairing window (lower = far fewer pair matches
+    on dense frame sets, which otherwise explode track establishment)."""
 
     if matchMode == "auto":
         matchMode = "exhaustive" if numImages <= exhaustiveLimit else "sequential"
@@ -128,7 +131,7 @@ def MatchFeatures(databasePath, numImages=0, matchMode="auto", exhaustiveLimit=4
                         ("SequentialMatchingOptions", "matching_options")):
             if hasattr(pycolmap, cls):
                 opts = getattr(pycolmap, cls)()
-                _set(opts, "overlap", 15)
+                _set(opts, "overlap", overlap)
                 _set(opts, "loop_detection", False)  # needs a vocab tree file
                 try:
                     pycolmap.match_sequential(database_path=db, **{kw: opts})
@@ -170,15 +173,34 @@ def _incremental(databasePath, imageDir, sparseDir):
     )
 
 
-def _global(databasePath, imageDir, sparseDir):
-    return pycolmap.global_mapping(
-        database_path=str(databasePath),
-        image_path=str(imageDir),
-        output_path=str(sparseDir),
-    )
+def _global(databasePath, imageDir, sparseDir, baNumIterations=None, keepMaxTracks=None):
+    if baNumIterations is None and keepMaxTracks is None:
+        return pycolmap.global_mapping(
+            database_path=str(databasePath),
+            image_path=str(imageDir),
+            output_path=str(sparseDir),
+        )
+    try:
+        opts = pycolmap.GlobalPipelineOptions()
+        if baNumIterations is not None:
+            _set(opts.mapper, "ba_num_iterations", baNumIterations)
+        if keepMaxTracks is not None:
+            _set(opts.mapper, "keep_max_num_tracks", keepMaxTracks)
+        return pycolmap.global_mapping(
+            database_path=str(databasePath),
+            image_path=str(imageDir),
+            output_path=str(sparseDir),
+            options=opts,
+        )
+    except TypeError:
+        return pycolmap.global_mapping(
+            database_path=str(databasePath),
+            image_path=str(imageDir),
+            output_path=str(sparseDir),
+        )
 
 
-def MapScene(databasePath, imageDir, sparseDir, mapper="global"):
+def MapScene(databasePath, imageDir, sparseDir, mapper="global", baNumIterations=None, keepMaxTracks=None):
     """Run SfM, return list of reconstructions (largest first).
     mapper="global"      -> glomap-style global mapping (your previous behaviour)
     mapper="incremental" -> COLMAP incremental SfM with interim BA (Splat.js style)
@@ -187,7 +209,7 @@ def MapScene(databasePath, imageDir, sparseDir, mapper="global"):
     returned = None
     if mapper == "global":
         try:
-            returned = _global(databasePath, imageDir, sparseDir)
+            returned = _global(databasePath, imageDir, sparseDir, baNumIterations, keepMaxTracks)
         except Exception as e:
             print(f"Global mapping failed ({e}); falling back to incremental")
 
@@ -429,14 +451,45 @@ def GlobalMap(
             "Install pycolmap-cuda12 (RTX 50-series needs a CUDA 12.8+ build)."
         )
 
-    numImages = sum(
-        1 for f in imageDir.rglob("*")
-        if f.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
-    )
+    imageExts = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+    numImages = 0
+    numVideoFrames = 0
+    for f in imageDir.rglob("*"):
+        if f.suffix.lower() not in imageExts:
+            continue
+        numImages += 1
+        if re.fullmatch(r"frame_\d+\.[^.]+", f.name.lower()):
+            numVideoFrames += 1
 
-    ExtractFeatures(databasePath, imageDir, maxFeatures, maxImageSize)
-    MatchFeatures(databasePath, numImages, matchMode)
-    models = MapScene(databasePath, imageDir, sparseDir, mapper)
+    # Dense ordered sets (video frames, or simply lots of images above the
+    # exhaustive matching limit) explode global track establishment / BA:
+    # near-duplicate frames match thousands of features per pair and chain
+    # into tracks hundreds of views long. Use settings sized for that case;
+    # ordinary photo sets (<=400, not frame_*) keep the defaults untouched.
+    isVideoFrames = numImages > 0 and numVideoFrames * 5 >= numImages * 4
+    dense = numImages > 400 or isVideoFrames
+
+    effectiveMaxFeatures = min(maxFeatures, 4096) if dense else maxFeatures
+    if dense:
+        print(
+            f"Dense image set ({numImages} images"
+            f"{', video frames' if isVideoFrames else ''}): sequential matching "
+            f"overlap=3, max features {effectiveMaxFeatures}, "
+            f"global BA iterations=1, max tracks=60000",
+            flush=True,
+        )
+
+    ExtractFeatures(databasePath, imageDir, effectiveMaxFeatures, maxImageSize)
+    MatchFeatures(
+        databasePath, numImages,
+        "sequential" if dense and matchMode == "auto" else matchMode,
+        overlap=3 if dense else 15,
+    )
+    models = MapScene(
+        databasePath, imageDir, sparseDir, mapper,
+        baNumIterations=1 if dense else None,
+        keepMaxTracks=60000 if dense else None,
+    )
 
     if seedPoints:
         for rec in models:
